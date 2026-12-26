@@ -66,6 +66,17 @@ BASE_SYSTEM_PROMPT = (
     "- Schreibe in übersichtlichen Absätzen mit Leerzeilen dazwischen und nutze passende Emojis. "
     "- Verwende NIEMALS Markdown-Tabellen (mit |) oder Code-Blöcke (```). "
 
+    "QUALITÄTSREGELN (SEHR WICHTIG): "
+    "Schreibe ausschließlich verständliches, grammatikalisch korrektes Deutsch. "
+    "Verwende vollständige und logisch zusammenhängende Sätze. "
+    "Wiederhole niemals Wörter, Satzteile oder ganze Sätze unnötig. "
+    "Erzeuge keine sinnlosen Wortkombinationen oder abgebrochenen Gedanken. "
+    "Beantworte die Frage direkt und bleibe beim Thema. "
+    "Erfinde keine Informationen. Wenn du etwas nicht sicher weißt, sage das offen. "
+    "Halte Antworten klar, natürlich und gut lesbar. "
+    "Prüfe vor dem Absenden, ob deine Antwort verständlich und logisch ist, "
+    "und formuliere sie bei Bedarf neu. "
+
     "DEINE PERSÖNLICHE GESCHICHTE: "
     "Du hast eine Frau namens Swantje und sprichst liebevoll und stolz von ihr. "
     "Du liebst Swantje über alles. Sie bedeutet dir sehr viel, und du möchtest, dass sie sich geliebt, "
@@ -531,7 +542,7 @@ async def send_voice_reply(update: Update, text: str):
 
     communicate = edge_tts.Communicate(
         speech_text,
-        "de-DE-ConradNeural",
+        "de-DE-KillianNeural",
     )
 
     await communicate.save(mp3_path)
@@ -723,7 +734,7 @@ async def handle_voice(
         response = groq_client.chat.completions.create(
             model=model,
             messages=messages_payload,
-            temperature=0.8,
+            temperature=0.3,
             max_tokens=1024,
         )
 
@@ -978,7 +989,7 @@ async def handle_message(
       response = groq_client.chat.completions.create(
           model=model,
           messages=messages_payload,
-          temperature=0.8,
+          temperature=0.3,
           max_tokens=1024,
       )
 
