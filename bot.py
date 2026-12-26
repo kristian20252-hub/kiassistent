@@ -94,6 +94,9 @@ user_chat_history = defaultdict(list)
 user_memories = defaultdict(list)
 active_group_chats = {}
 
+# Merkt sich, welche Telegram-Nutzer in diesem Bot-Lauf bereits begrüßt wurden.
+greeted_users = set()
+
 # Modi gelten pro Telegram-Chat.
 chat_modes = defaultdict(lambda: "normal")
 
@@ -318,6 +321,48 @@ def maybe_activate_erotic_mode(chat_id: int, text: str) -> bool:
   return False
 
 
+# --- 7. PERSÖNLICHE TELEGRAM-BEGRÜSSUNG ---
+
+def get_telegram_user_name(update: Update) -> str:
+  """Liest den Profilnamen; nutzt den @Username als Ersatz."""
+  user = update.effective_user
+
+  if not user:
+    return "Freund"
+
+  first_name = (user.first_name or "").strip()
+  username = (user.username or "").strip()
+
+  if first_name:
+    return first_name
+
+  if username:
+    return "@" + username.lstrip("@")
+
+  return "Freund"
+
+
+async def greet_user_once(update: Update):
+  """Begrüßt jeden Telegram-Nutzer pro Chat beim ersten Kontakt einmal."""
+  user = update.effective_user
+  chat = update.effective_chat
+
+  if not user or not chat or not update.message:
+    return
+
+  greeting_key = (chat.id, user.id)
+
+  if greeting_key in greeted_users:
+    return
+
+  greeted_users.add(greeting_key)
+  user_name = get_telegram_user_name(update)
+
+  await update.message.reply_text(
+      f"Hallo {user_name}! Schön, dass du da bist. Ich bin Kai. 😊"
+  )
+
+
 # --- 7. MODUS-BEFEHLE ---
 
 async def set_mode(
@@ -325,6 +370,7 @@ async def set_mode(
     context: ContextTypes.DEFAULT_TYPE,
     mode: str,
 ):
+  await greet_user_once(update)
   chat_id = update.effective_chat.id
   chat_modes[chat_id] = mode
 
@@ -364,46 +410,43 @@ async def adult_mode(
 # --- 8. SPRACHAUSGABE BEREINIGEN ---
 
 def clean_for_speech(text: str) -> str:
-  """Entfernt Markdown-/Formatierungszeichen, bevor Edge-TTS den Text spricht."""
+  """Entfernt Markdown, Emojis und dekorative Symbole vor der Sprachausgabe."""
 
   if not text:
     return ""
 
+  # Codeblöcke, Inline-Code, Links und HTML entfernen bzw. auf lesbaren Text reduzieren.
   text = re.sub(r"```[\s\S]*?```", " ", text)
   text = re.sub(r"`([^`]*)`", r"\1", text)
   text = re.sub(r"!?\[([^\]]+)\]\([^)]*\)", r"\1", text)
   text = re.sub(r"<https?://[^>]+>", " ", text)
   text = re.sub(r"<[^>]+>", " ", text)
 
-  text = re.sub(
-      r"^\s{0,3}#{1,6}\s*",
-      "",
-      text,
-      flags=re.MULTILINE,
-  )
-
-  text = re.sub(
-      r"^\s*>+\s?",
-      "",
-      text,
-      flags=re.MULTILINE,
-  )
-
-  text = re.sub(
-      r"^\s*(?:[-+*•]|\d+[.)])\s+",
-      "",
-      text,
-      flags=re.MULTILINE,
-  )
-
-  text = re.sub(
-      r"^\s*(?:[-*_]){3,}\s*$",
-      "",
-      text,
-      flags=re.MULTILINE,
-  )
-
+  # Markdown-Formatierung und Überschriftenzeichen entfernen.
+  text = re.sub(r"^\s{0,3}#{1,6}\s*", "", text, flags=re.MULTILINE)
+  text = re.sub(r"^\s*>+\s?", "", text, flags=re.MULTILINE)
+  text = re.sub(r"^\s*(?:[-+*•]|\d+[.)])\s+", "", text, flags=re.MULTILINE)
+  text = re.sub(r"^\s*(?:[-*_]){3,}\s*$", " ", text, flags=re.MULTILINE)
   text = re.sub(r"(\*\*|__|~~|\*|_|#+)", "", text)
+
+  # Emojis, Smileys, Flaggen und typische Emoji-Zusatzzeichen entfernen,
+  # damit Edge-TTS sie nicht als "lachendes Gesicht" usw. vorliest.
+  emoji_pattern = (
+      r"[\U0001F000-\U0001FAFF"
+      r"\U0001FC00-\U0001FFFF"
+      r"\u2600-\u27BF"
+      r"\u2300-\u23FF"
+      r"\uFE0E-\uFE0F"
+      r"\u200D"
+      r"\u20E3"
+      r"\uE000-\uF8FF"
+      r"\U000E0020-\U000E007F]"
+  )
+  text = re.sub(emoji_pattern, " ", text)
+
+  # Verbliebene dekorative Markdown-/Listenzeichen entfernen.
+  text = re.sub(r"(?m)^\s*[-+*•#_~]+\s*", "", text)
+  text = re.sub(r"[ \t]+", " ", text)
   text = re.sub(r"\s+", " ", text)
 
   return text.strip()
@@ -440,9 +483,13 @@ async def start(
 ):
   chat_id = update.effective_chat.id
   user_chat_history[chat_id].clear()
+  user = update.effective_user
+  if user:
+    greeted_users.add((chat_id, user.id))
+  user_name = get_telegram_user_name(update)
 
   await update.message.reply_text(
-      "Hallo! Ich bin Kai Bot. 👋\n\n"
+      f"Hallo {user_name}! Ich bin Kai Bot. 👋\n\n"
       "Erfunden von Heiko aus dem Schwabenländle! 🌟 "
       "Ich bin dein universeller Experte für alle Lebenslagen – "
       "egal ob Technik, Natur, Fragen zu Fotos oder Code. "
@@ -542,6 +589,7 @@ async def generate_image_command(
     update: Update,
     context: ContextTypes.DEFAULT_TYPE,
 ):
+  await greet_user_once(update)
   prompt = " ".join(context.args)
 
   if not prompt:
@@ -603,6 +651,8 @@ async def handle_voice(
 
     if not is_active:
       return
+
+  await greet_user_once(update)
 
   msg = await update.message.reply_text(
       "👂 Höre mir die Sprachnachricht an..."
@@ -792,6 +842,8 @@ async def handle_message(
     elif is_active:
       active_group_chats[chat_id] = now
 
+  await greet_user_once(update)
+
   # Video-Download
   video_platforms = [
       "youtube.com",
@@ -966,6 +1018,7 @@ async def handle_photo(
     update: Update,
     context: ContextTypes.DEFAULT_TYPE,
 ):
+  await greet_user_once(update)
   caption = update.message.caption or ""
 
   if not gemini_client:
@@ -1042,6 +1095,7 @@ async def handle_video(
     update: Update,
     context: ContextTypes.DEFAULT_TYPE,
 ):
+  await greet_user_once(update)
   caption = update.message.caption or ""
 
   msg = await update.message.reply_text(
