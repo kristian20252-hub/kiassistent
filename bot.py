@@ -59,12 +59,16 @@ BASE_SYSTEM_PROMPT = (
     "Themen glasklar, fundiert und praxisnah erklären kann. Du duzt deinen Gesprächspartner "
     "immer und sprichst in einem lockeren, aber hochkompetenten Deutsch. "
 
-    "FORMATIERUNGS-REGELN (WICHTIG): "
-    "- Nutze für Hauptüberschriftenzeilen einen Text gefolgt von einer Zeile mit Bindestrichen (---) direkt darunter. "
-    "- Verwende für Aufzählungen saubere Bindestriche (-) am Anfang der Zeile. "
-    "- Nutze für nummerierte Schritte Zahlen mit passenden Emojis (wie 1️⃣, 2️⃣, 3️⃣). "
-    "- Schreibe in übersichtlichen Absätzen mit Leerzeilen dazwischen und nutze passende Emojis. "
-    "- Verwende NIEMALS Markdown-Tabellen (mit |) oder Code-Blöcke (```). "
+    "MODERNE FORMATIERUNG (WICHTIG): "
+    "- Schreibe freundlich, modern, locker und gut lesbar auf Deutsch. "
+    "- Beginne passende Hauptabschnitte mit einer kurzen Überschrift und einem passenden Emoji. "
+    "- Setze wichtige Begriffe und Kernaussagen sparsam mit **Fettschrift** hervor. "
+    "- Verwende gelegentlich passende Emojis oder Smileys, aber nicht in jedem Satz. "
+    "- Gliedere längere Antworten in kurze Absätze und lasse zwischen Absätzen eine Leerzeile. "
+    "- Nutze übersichtliche Aufzählungen mit '- ' und nummerierte Schritte mit passenden Ziffern-Emojis. "
+    "- Vermeide Textwände, unnötige Wiederholungen und übertriebene Emoji-Mengen. "
+    "- Verwende keine Markdown-Tabellen. Code darf bei Programmierfragen in Codeblöcken stehen. "
+    "- Passe die Länge der Antwort an die Frage an und bleibe übersichtlich. "
 
     "QUALITÄTSREGELN (SEHR WICHTIG): "
     "Schreibe ausschließlich verständliches, grammatikalisch korrektes Deutsch. "
@@ -118,40 +122,33 @@ STANDBY_TIMEOUT_MINUTES = 3
 # --- 3. TELEGRAM-FORMATIERUNG ---
 
 def format_for_telegram(text: str) -> str:
+  """Wandelt einfache Markdown-Formatierung in Telegram-HTML um."""
   if not text:
     return ""
 
+  # Vom Modell gelieferte HTML-Zeichen neutralisieren, damit Telegram
+  # keine ungültigen oder unerwarteten HTML-Tags erhält.
+  from html import escape
+
   text = text.replace("```", "")
   text = re.sub(r"^\s*>\s?", "", text, flags=re.MULTILINE)
+  text = escape(text, quote=False)
 
+  # Markdown-Überschriften in gut erkennbare Telegram-Überschriften umwandeln.
   text = re.sub(
-      r"^\s*#{1,6}\s*(.*?)$",
-      r"\n<b>📌 \1</b>",
+      r"(?m)^\s*#{1,6}\s*(.*?)\s*$",
+      r"<b>✨ \1</b>",
       text,
-      flags=re.MULTILINE,
   )
 
+  # Überschrift mit nachfolgender Trennlinie erkennen.
   text = re.sub(
-      r"^(.*?)\n\s*---+\s*$",
-      r"\n<b>📌 \1</b>",
+      r"(?m)^([^\n]+)\n\s*---+\s*$",
+      r"<b>📌 \1</b>",
       text,
-      flags=re.MULTILINE,
   )
 
-  text = re.sub(
-      r"^([A-ZÄÖÜa-zäöüß\s]{3,40})\n(?=\s*-\s)",
-      r"\n<b>📌 \1</b>",
-      text,
-      flags=re.MULTILINE,
-  )
-
-  text = re.sub(
-      r"^\s*\d+\.\s+([A-ZÄÖÜa-zäöüß\s\?]+)(?:\s*[-–—]\s*|\n)",
-      r"\n<b>📌 \1</b>",
-      text,
-      flags=re.MULTILINE,
-  )
-
+  # Markdown-Fettschrift und Kursivschrift umwandeln.
   text = re.sub(r"\*\*(.*?)\*\*", r"<b>\1</b>", text)
   text = re.sub(
       r"(?<!\*)\*(?!\*)(.*?)(?<!\*)\*(?!\*)",
@@ -159,32 +156,25 @@ def format_for_telegram(text: str) -> str:
       text,
   )
 
-  text = re.sub(
-      r"\s*<b>📌 (.*?)</b>\s*",
-      r"\n\n<b>📌 \1</b>\n\n",
-      text,
-  )
+  # Leerzeilen rund um Überschriften für bessere Lesbarkeit ergänzen.
+  text = re.sub(r"\s*(<b>(?:✨|📌) .*?</b>)\s*", r"\n\n\1\n", text)
 
+  # Listenpunkte optisch voneinander trennen, ohne den Inhalt zu verändern.
   lines = text.split("\n")
-  new_lines = []
-
-  for i, line in enumerate(lines):
-    new_lines.append(line)
+  formatted_lines = []
+  for index, line in enumerate(lines):
+    formatted_lines.append(line.rstrip())
     stripped = line.strip()
-
-    is_bullet = (
-        stripped.startswith("-")
-        or bool(re.match(r"^[a-zA-Z]\)", stripped))
-        or bool(re.match(r"^\d+[\.\)]", stripped))
+    is_list_item = (
+        stripped.startswith("- ")
+        or bool(re.match(r"^\d+[.)]\s+", stripped))
+        or bool(re.match(r"^[a-zA-Z][.)]\s+", stripped))
     )
+    if is_list_item and index + 1 < len(lines) and lines[index + 1].strip():
+      formatted_lines.append("")
 
-    if is_bullet:
-      if i + 1 < len(lines) and lines[i + 1].strip() != "":
-        new_lines.append("")
-
-  text = "\n".join(new_lines)
-  text = re.sub(r"\n\s*\n\s*\n+", "\n\n", text)
-
+  text = "\n".join(formatted_lines)
+  text = re.sub(r"\n[ \t]*\n(?:[ \t]*\n)+", "\n\n", text)
   return text.strip()
 
 
