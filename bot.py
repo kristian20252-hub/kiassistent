@@ -4,6 +4,7 @@ import io
 import os
 import re
 import sqlite3
+import random
 import urllib.parse
 import html
 import edge_tts
@@ -61,6 +62,12 @@ gemini_client = genai.Client(api_key=GEMINI_API_KEY) if GEMINI_API_KEY else None
 
 DATABASE_PATH = os.environ.get("DATABASE_PATH", "kai_history.db")
 
+# Swantjes Telegram-ID wird in Render als Environment Variable gesetzt.
+try:
+    SWANTJE_TELEGRAM_ID = int(os.environ.get("SWANTJE_TELEGRAM_ID", "0"))
+except (TypeError, ValueError):
+    SWANTJE_TELEGRAM_ID = 0
+
 
 # ============================================================
 # 3. DAUERHAFTES LANGZEITGEDÄCHTNIS
@@ -95,6 +102,23 @@ def initialize_database():
         db.execute("""
             CREATE INDEX IF NOT EXISTS idx_messages_user
             ON messages(user_id, id)
+        """)
+
+        # Dauerhafte Fakten: unabhängig von /reset und Bot-Neustarts.
+        db.execute("""
+            CREATE TABLE IF NOT EXISTS personal_facts (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                user_id INTEGER,
+                chat_id INTEGER NOT NULL,
+                fact TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                UNIQUE(user_id, chat_id, fact)
+            )
+        """)
+
+        db.execute("""
+            CREATE INDEX IF NOT EXISTS idx_personal_facts_user
+            ON personal_facts(user_id, id)
         """)
 
         db.commit()
@@ -145,120 +169,190 @@ def save_message(update, role, content, message_type="text"):
         print(f"Fehler beim Speichern der Nachricht: {e}")
 
 
-def get_recent_archive(chat_id, limit=12):
-    """Holt die letzten dauerhaft gespeicherten Nachrichten."""
+def _archive_scope_sql(chat_id, user_id=None):
+    """Baut den Archivfilter für einen Chat und optional Swantje."""
+    if user_id:
+        return "(chat_id = ? OR user_id = ?)", [chat_id, user_id]
+    return "chat_id = ?", [chat_id]
 
+
+def get_recent_archive(chat_id, limit=12, user_id=None):
+    """Holt die letzten dauerhaft gespeicherten Nachrichten."""
+    where_sql, params = _archive_scope_sql(chat_id, user_id)
     try:
         with get_db() as db:
-            rows = db.execute("""
-                SELECT role, content, created_at
+            rows = db.execute(f"""
+                SELECT id, chat_id, user_id, username, role, content,
+                       message_type, created_at
                 FROM messages
-                WHERE chat_id = ?
+                WHERE {where_sql}
                 ORDER BY id DESC
                 LIMIT ?
-            """, (chat_id, limit)).fetchall()
-
+            """, (*params, limit)).fetchall()
         return list(reversed(rows))
-
     except Exception as e:
         print(f"Fehler beim Laden der History: {e}")
         return []
 
 
-def search_archive(chat_id, query, limit=8):
-    """Sucht ältere Gespräche anhand passender Schlüsselwörter."""
-
+def search_archive(chat_id, query, limit=10, user_id=None):
+    """Durchsucht das vollständige Archiv nach Begriffen der aktuellen Frage."""
     stopwords = {
-        "aber", "auch", "eine", "einer", "eines", "einem",
-        "einen", "dass", "diese", "dieser", "dieses", "haben",
-        "hatte", "hast", "kann", "kannst", "können", "soll",
-        "sollen", "wurde", "werden", "warum", "wieso", "bitte",
-        "dann", "damit", "oder", "und", "der", "die", "das",
-        "ist", "ich", "du", "wir", "mir", "mich", "mein",
-        "meine", "dein", "deine", "was", "wie", "wer",
-        "wann", "wo", "denn", "noch", "schon", "über",
+        "aber", "auch", "eine", "einer", "eines", "einem", "einen",
+        "dass", "diese", "dieser", "dieses", "haben", "hatte", "hast",
+        "kann", "kannst", "können", "soll", "sollen", "wurde", "werden",
+        "warum", "wieso", "bitte", "dann", "damit", "oder", "und", "der",
+        "die", "das", "ist", "ich", "du", "wir", "mir", "mich", "mein",
+        "meine", "dein", "deine", "was", "wie", "wer", "wann", "wo",
+        "denn", "noch", "schon", "über", "hallo", "hey", "heute", "gestern",
     }
-
-    words = [
-        word for word in re.findall(r"[\wäöüß]{4,}", query.lower())
+    words = list(dict.fromkeys(
+        word for word in re.findall(r"[\wäöüß]{3,}", query.casefold())
         if word not in stopwords
-    ]
-
+    ))[:10]
     if not words:
         return []
 
-    conditions = []
-    parameters = [chat_id]
-
-    for word in words[:8]:
-        conditions.append("LOWER(content) LIKE ?")
-        parameters.append(f"%{word}%")
-
-    sql = f"""
-        SELECT role, content, created_at
-        FROM messages
-        WHERE chat_id = ?
-        AND ({' OR '.join(conditions)})
-        ORDER BY id DESC
-        LIMIT ?
-    """
-
-    parameters.append(limit)
-
+    where_sql, params = _archive_scope_sql(chat_id, user_id)
+    matches = " OR ".join(["LOWER(content) LIKE ?" for _ in words])
+    score = " + ".join(["CASE WHEN LOWER(content) LIKE ? THEN 1 ELSE 0 END" for _ in words])
+    like_params = [f"%{word}%" for word in words]
     try:
         with get_db() as db:
-            rows = db.execute(sql, parameters).fetchall()
-
-        return list(reversed(rows))
-
+            rows = db.execute(f"""
+                SELECT id, chat_id, user_id, username, role, content,
+                       message_type, created_at, ({score}) AS relevance
+                FROM messages
+                WHERE {where_sql} AND ({matches})
+                ORDER BY relevance DESC, id DESC
+                LIMIT ?
+            """, (*like_params, *params, *like_params, limit)).fetchall()
+        return list(rows)
     except Exception as e:
         print(f"Fehler bei der Archivsuche: {e}")
         return []
 
 
-def get_archive_count(chat_id):
+def get_archive_count(chat_id, user_id=None):
+    where_sql, params = _archive_scope_sql(chat_id, user_id)
     try:
         with get_db() as db:
-            row = db.execute("""
-                SELECT COUNT(*) AS amount
-                FROM messages
-                WHERE chat_id = ?
-            """, (chat_id,)).fetchone()
-
+            row = db.execute(
+                f"SELECT COUNT(*) AS amount FROM messages WHERE {where_sql}",
+                params,
+            ).fetchone()
         return row["amount"]
-
     except Exception:
         return 0
 
 
-def build_long_term_context(chat_id, user_text):
-    """Stellt passende alte Erinnerungen für Kai bereit."""
+def get_messages_around(message_id, chat_id, user_id=None, radius=3):
+    """Lädt den Gesprächsausschnitt rund um einen gefundenen Archivtreffer."""
+    where_sql, params = _archive_scope_sql(chat_id, user_id)
+    try:
+        with get_db() as db:
+            rows = db.execute(f"""
+                SELECT id, chat_id, user_id, username, role, content,
+                       message_type, created_at
+                FROM messages
+                WHERE {where_sql} AND id BETWEEN ? AND ?
+                ORDER BY id ASC
+            """, (*params, max(1, message_id - radius), message_id + radius)).fetchall()
+        return rows
+    except Exception as e:
+        print(f"Fehler beim Laden des Gesprächsausschnitts: {e}")
+        return []
 
-    recent = get_recent_archive(chat_id, 10)
-    relevant = search_archive(chat_id, user_text, 6)
 
+def get_message_by_distance(chat_id, distance, user_id=None):
+    """Findet eine Nachricht, die ungefähr N gespeicherte Nachrichten zurückliegt."""
+    where_sql, params = _archive_scope_sql(chat_id, user_id)
+    try:
+        with get_db() as db:
+            row = db.execute(f"""
+                SELECT id FROM messages
+                WHERE {where_sql}
+                ORDER BY id DESC
+                LIMIT 1 OFFSET ?
+            """, (*params, max(0, distance - 1))).fetchone()
+        return row["id"] if row else None
+    except Exception as e:
+        print(f"Fehler bei der Archivposition: {e}")
+        return None
+
+
+def save_personal_fact(chat_id, user_id, fact):
+    """Speichert erkannte persönliche Angaben dauerhaft und ohne Duplikate."""
+    if not fact or not fact.strip():
+        return
+    try:
+        with get_db() as db:
+            db.execute("""
+                INSERT OR IGNORE INTO personal_facts
+                (user_id, chat_id, fact, created_at)
+                VALUES (?, ?, ?, ?)
+            """, (
+                user_id, chat_id, fact.strip(),
+                datetime.datetime.now().isoformat(timespec="seconds"),
+            ))
+            db.commit()
+    except Exception as e:
+        print(f"Fehler beim Speichern persönlicher Fakten: {e}")
+
+
+def get_personal_facts(chat_id, user_id=None, limit=40):
+    where_sql, params = _archive_scope_sql(chat_id, user_id)
+    try:
+        with get_db() as db:
+            rows = db.execute(f"""
+                SELECT DISTINCT fact FROM personal_facts
+                WHERE {where_sql}
+                ORDER BY id DESC
+                LIMIT ?
+            """, (*params, limit)).fetchall()
+        return [row["fact"] for row in reversed(rows)]
+    except Exception as e:
+        print(f"Fehler beim Laden persönlicher Fakten: {e}")
+        return []
+
+
+def build_long_term_context(chat_id, user_text, user_id=None):
+    """Stellt passende alte Gespräche samt Nachbar-Nachrichten bereit."""
+    recent = get_recent_archive(chat_id, 14, user_id=user_id)
+    relevant = search_archive(chat_id, user_text, 8, user_id=user_id)
+    selected = {}
+
+    for row in recent:
+        selected[row["id"]] = row
+
+    for hit in relevant:
+        for row in get_messages_around(hit["id"], chat_id, user_id=user_id, radius=2):
+            selected[row["id"]] = row
+
+    # Unterstützt ausdrückliche Rückfragen wie „Was war vor 100 Nachrichten?“
+    distance_match = re.search(
+        r"(?:vor|etwa|ungefähr|circa|ca\.?)[^0-9]{0,20}(\d{1,4})\s*nachrichten|"
+        r"(\d{1,4})\s*nachrichten\s*(?:zurück|zuvor|früher)",
+        user_text.casefold(),
+    )
+    if distance_match:
+        distance = int(distance_match.group(1) or distance_match.group(2))
+        if 1 <= distance <= 10000:
+            anchor_id = get_message_by_distance(chat_id, distance, user_id=user_id)
+            if anchor_id:
+                for row in get_messages_around(anchor_id, chat_id, user_id=user_id, radius=5):
+                    selected[row["id"]] = row
+
+    if not selected:
+        return "Es liegen noch keine früheren Gespräche im Archiv vor."
+
+    rows = sorted(selected.values(), key=lambda row: row["id"])
     parts = []
-
-    if relevant:
-        parts.append("PASSENDE FRÜHERE GESPRÄCHE:")
-
-        for row in relevant:
-            role = "Nutzer" if row["role"] == "user" else "Kai"
-            parts.append(
-                f"{role}: {row['content'][:1200]}"
-            )
-
-    if recent:
-        parts.append("\nLETZTE GESPRÄCHE:")
-
-        for row in recent:
-            role = "Nutzer" if row["role"] == "user" else "Kai"
-            parts.append(
-                f"{role}: {row['content'][:1200]}"
-            )
-
-    if not parts:
-        return "Es liegen noch keine früheren Gespräche vor."
+    for row in rows[-55:]:
+        role = "Kai" if row["role"] == "assistant" else (row["username"] or "Nutzer")
+        stamp = row["created_at"] or "Zeit unbekannt"
+        content = str(row["content"] or "")[:1100]
+        parts.append(f"[{stamp} | Nachricht #{row['id']}] {role}: {content}")
 
     return "\n".join(parts)
 
@@ -340,7 +434,11 @@ BASE_SYSTEM_PROMPT = (
 )
 
 
-def get_current_system_prompt(chat_id, user_text=""):
+def is_swantje(user_id):
+    return bool(SWANTJE_TELEGRAM_ID and user_id == SWANTJE_TELEGRAM_ID)
+
+
+def get_current_system_prompt(chat_id, user_text="", user_id=None):
     mode = chat_modes[chat_id]
 
     mode_prompt = ""
@@ -361,19 +459,36 @@ def get_current_system_prompt(chat_id, user_text=""):
             "Respektiere Zustimmung und Grenzen."
         )
 
-    facts = "\n".join(user_memories[chat_id])
+    facts_list = list(user_memories[chat_id])
+    facts_list.extend(get_personal_facts(chat_id, user_id=user_id))
+    facts = "\n".join(dict.fromkeys(facts_list))
 
     if not facts:
         facts = "Noch keine zusätzlichen persönlichen Fakten."
 
-    archive_context = build_long_term_context(chat_id, user_text)
+    spouse_prompt = ""
+    if is_swantje(user_id):
+        spouse_prompt = (
+            "\n\nIDENTITÄT DIESES GESPRÄCHSPARTNERS: "
+            "Die Telegram-ID dieses Nutzers stimmt exakt mit "
+            "SWANTJE_TELEGRAM_ID überein. Das ist Swantje, Kais Ehefrau. "
+            "Behandle sie in allen Modi als seine Frau und sprich sie "
+            "liebevoll, respektvoll und vertraut an. Verwechsle sie "
+            "nicht mit einer fremden Nutzerin. Nutze das gemeinsame "
+            "Archiv unten, um frühere Gespräche wieder aufzunehmen. "
+            "Erfinde keine gemeinsamen Erlebnisse oder Erinnerungen. "
+        )
+
+    archive_context = build_long_term_context(chat_id, user_text, user_id=user_id)
 
     return (
         BASE_SYSTEM_PROMPT
+        + spouse_prompt
         + mode_prompt
         + "\n\nPERSÖNLICHE FAKTEN:\n"
         + facts
-        + "\n\nDAUERHAFTE GESPRÄCHSERINNERUNGEN:\n"
+        + "\n\nDAUERHAFTE GESPRÄCHSERINNERUNGEN "
+          "(Archivsuche über gespeicherte Nachrichten):\n"
         + archive_context
     )
 
@@ -444,11 +559,38 @@ async def greet_user_once(update):
 
     greeted_users.add(key)
 
-    name = get_telegram_user_name(update)
+    mode = chat_modes[chat.id]
 
-    await update.message.reply_text(
-        f"Hallo {name}! Schön, dass du da bist. Ich bin Kai. 😊"
-    )
+    if is_swantje(user.id):
+        greetings = {
+            "normal": [
+                "Hallo Svantje, wie geht's dir? 😊",
+                "Hallo Sonnenschein, wie war dein Tag? ☀️",
+                "Guten Morgen, Svantje! Schön, von dir zu hören. ❤️",
+                "Hey Svantje, wie geht es dir heute?",
+                "Na, Sonnenschein, alles gut bei dir? 😊",
+            ],
+            "flirt": [
+                "Hallo Schatz, wie geht's dir? ❤️",
+                "Hey Baby, was machst du Schönes? 😉",
+                "Na, meine Süße, wie läuft dein Tag? 😘",
+                "Hallo Sonnenschein, schön, dass du da bist! ☀️",
+                "Hey Hübsche, wie geht's meinem Lieblingsmenschen? ❤️",
+            ],
+            "adult": [
+                "Hallo Schatz, wie geht's dir? ❤️",
+                "Na, meine Süße, wie ist deine Stimmung heute? 😉",
+                "Hey Baby, schön, dass du da bist. 😘",
+                "Hallo meine Schöne, wie geht es dir? ❤️",
+                "Na, Schatz, hast du einen schönen Tag?",
+            ],
+        }
+        greeting = random.choice(greetings.get(mode, greetings["normal"]))
+    else:
+        name = get_telegram_user_name(update)
+        greeting = f"Hallo {name}! Schön, dass du da bist. Ich bin Kai. 😊"
+
+    await update.message.reply_text(greeting)
 
 
 # ============================================================
@@ -548,7 +690,7 @@ def clean_for_speech(text):
 # 10. PERSÖNLICHE FAKTEN LERNEN
 # ============================================================
 
-def check_and_learn(chat_id, text):
+def check_and_learn(chat_id, text, user_id=None):
     lower = text.lower()
 
     keywords = [
@@ -566,6 +708,7 @@ def check_and_learn(chat_id, text):
     if any(keyword in lower for keyword in keywords):
         if text not in user_memories[chat_id]:
             user_memories[chat_id].append(text)
+        save_personal_fact(chat_id, user_id, text)
 
 
 # ============================================================
@@ -643,10 +786,11 @@ def get_gemini_models():
     ]
 
 
-def generate_ai_reply(chat_id, user_text):
+def generate_ai_reply(chat_id, user_text, user_id=None):
     current_prompt = get_current_system_prompt(
         chat_id,
         user_text,
+        user_id=user_id,
     )
 
     messages = [
@@ -718,7 +862,8 @@ async def reset(update, context):
     chat_id = update.effective_chat.id
 
     user_chat_history[chat_id].clear()
-    user_memories[chat_id].clear()
+    # user_memories und die SQLite-Tabellen bleiben erhalten.
+    # /reset setzt ausschließlich den aktiven Kurzzeit-Kontext zurück.
 
     if chat_id in active_group_chats:
         del active_group_chats[chat_id]
@@ -741,13 +886,19 @@ async def history_command(update, context):
     chat_id = update.effective_chat.id
 
     try:
+        archive_user_id = (
+            SWANTJE_TELEGRAM_ID
+            if is_swantje(update.effective_user.id if update.effective_user else None)
+            else None
+        )
+        where_sql, params = _archive_scope_sql(chat_id, archive_user_id)
         with get_db() as db:
-            rows = db.execute("""
+            rows = db.execute(f"""
                 SELECT role, content, created_at
                 FROM messages
-                WHERE chat_id = ?
+                WHERE {where_sql}
                 ORDER BY id ASC
-            """, (chat_id,)).fetchall()
+            """, params).fetchall()
 
         if not rows:
             await update.message.reply_text(
@@ -1020,8 +1171,6 @@ async def handle_voice(update, context):
         if not active:
             return
 
-    await greet_user_once(update)
-
     msg = await update.message.reply_text(
         "👂 Ich höre mir deine Sprachnachricht an..."
     )
@@ -1059,7 +1208,8 @@ async def handle_voice(update, context):
         )
 
         maybe_activate_erotic_mode(chat_id, user_text)
-        check_and_learn(chat_id, user_text)
+        await greet_user_once(update)
+        check_and_learn(chat_id, user_text, update.effective_user.id if update.effective_user else None)
 
         if chat_type in ["group", "supergroup"]:
             active_group_chats[chat_id] = datetime.datetime.now()
@@ -1080,7 +1230,7 @@ async def handle_voice(update, context):
             parse_mode="HTML",
         )
 
-        reply = generate_ai_reply(chat_id, user_text)
+        reply = generate_ai_reply(chat_id, user_text, update.effective_user.id if update.effective_user else None)
 
         save_message(
             update,
@@ -1311,7 +1461,7 @@ async def handle_message(update, context):
         return
 
     # Persönliche Fakten lernen
-    check_and_learn(chat_id, user_text)
+    check_and_learn(chat_id, user_text, update.effective_user.id if update.effective_user else None)
 
     # Kurzzeitgedächtnis für das Modell
     user_chat_history[chat_id].append({
@@ -1324,7 +1474,7 @@ async def handle_message(update, context):
     )
 
     try:
-        reply = generate_ai_reply(chat_id, user_text)
+        reply = generate_ai_reply(chat_id, user_text, update.effective_user.id if update.effective_user else None)
 
         # Antwort dauerhaft archivieren
         save_message(
